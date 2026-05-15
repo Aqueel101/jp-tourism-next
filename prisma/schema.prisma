@@ -1,0 +1,592 @@
+// =============================================================================
+// Prisma Schema — Travel & Visa Services Platform
+// Provider : MongoDB (Atlas)
+// Generated from: docs/SDD.md v1.0
+// =============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mongodb"
+}
+
+// =============================================================================
+// ENUMS
+// =============================================================================
+
+/// Roles that a platform User can hold (SDD §3.1)
+enum Role {
+  SUPER_ADMIN
+  ADMIN
+  VENDOR
+  AGENCY_OWNER
+  AGENCY_STAFF
+}
+
+/// Service categories offered on the marketplace (SDD §3.2, §3.4)
+enum Category {
+  UMRAH
+  VISA
+  ATTESTATION
+  HOTEL
+  TRANSPORT
+}
+
+/// KYC verification lifecycle for Vendors (SDD §3.2)
+enum KycStatus {
+  PENDING
+  UNDER_REVIEW
+  APPROVED
+  REJECTED
+}
+
+/// Lifecycle status of a ServiceListing (SDD §3.4)
+enum ServiceStatus {
+  DRAFT
+  PENDING_APPROVAL
+  APPROVED
+  REJECTED
+  ARCHIVED
+}
+
+/// Lifecycle status of an Enquiry (SDD §3.5)
+enum EnquiryStatus {
+  OPEN
+  DRAFT_CREATED
+  QUOTED
+  CONVERTED
+  LOST
+}
+
+/// Lifecycle status of a DraftPackage (SDD §3.6)
+enum DraftStatus {
+  DRAFT
+  SENT
+  EXPIRED
+  CONVERTED
+}
+
+/// Lifecycle status of a Booking (SDD §3.7)
+enum BookingStatus {
+  PENDING
+  CONFIRMED
+  PROCESSING
+  COMPLETED
+  CANCELLED
+  REFUNDED
+}
+
+/// Booking fulfilment pipeline stage (SDD §3.7)
+enum BookingPipelineStage {
+  ENQUIRY
+  BOOKING_CREATED
+  DOCS_SUBMITTED
+  PROCESSING
+  COMPLETED
+}
+
+/// CRM customer pipeline stage (SDD §3.8)
+enum CustomerPipelineStage {
+  LEAD
+  ENQUIRY
+  BOOKING
+  PROCESSING
+  COMPLETED
+}
+
+/// Wallet transaction type (SDD §3.9)
+enum WalletTransactionType {
+  CREDIT
+  DEBIT
+  ESCROW_HOLD
+  ESCROW_RELEASE
+  REFUND
+  COMMISSION
+}
+
+/// Wallet transaction settlement status (SDD §3.9)
+enum TransactionStatus {
+  PENDING
+  COMPLETED
+  FAILED
+  REVERSED
+}
+
+/// Escrow ledger lifecycle (SDD §3.10)
+enum EscrowStatus {
+  HELD
+  RELEASED
+  REFUNDED
+  DISPUTED
+}
+
+/// Document review outcome (SDD §3.11)
+enum DocumentReviewStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+/// Invoice category (SDD §3.12)
+enum InvoiceType {
+  BOOKING
+  WALLET_RECHARGE
+  COMMISSION
+  REFUND
+}
+
+/// Invoice settlement status (SDD §3.12)
+enum InvoiceStatus {
+  DRAFT
+  ISSUED
+  PAID
+  VOID
+}
+
+/// Notification event type (SDD §3.13)
+enum NotificationType {
+  BOOKING
+  DOCUMENT
+  PAYMENT
+  STATUS_CHANGE
+  SYSTEM
+}
+
+/// Notification delivery channel (SDD §3.13)
+enum NotificationChannel {
+  IN_APP
+  WHATSAPP
+  EMAIL
+}
+
+/// Notification delivery status (SDD §3.13)
+enum DeliveryStatus {
+  PENDING
+  SENT
+  DELIVERED
+  FAILED
+}
+
+// =============================================================================
+// MODEL 1 — User
+// Central identity model shared across all roles (SDD §3.1)
+// =============================================================================
+
+model User {
+  id              String    @id @default(auto()) @map("_id") @db.ObjectId
+  email           String    @unique
+  passwordHash    String
+  role            Role
+  firstName       String
+  lastName        String
+  /// WhatsApp-enabled mobile number
+  phone           String?
+  isActive        Boolean   @default(true)
+  isEmailVerified Boolean   @default(false)
+  /// FK → Vendor (set when role = VENDOR)
+  vendorId        String?   @db.ObjectId
+  /// FK → Agency (set when role = AGENCY_OWNER | AGENCY_STAFF)
+  agencyId        String?   @db.ObjectId
+  lastLoginAt     DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  // ── Relations ──────────────────────────────────────────────────────────────
+  vendor           Vendor?          @relation("VendorUsers",    fields: [vendorId], references: [id], onDelete: SetNull)
+  agency           Agency?          @relation("AgencyUsers",    fields: [agencyId], references: [id], onDelete: SetNull)
+  createdEnquiries Enquiry[]        @relation("EnquiryCreator")
+  approvedListings ServiceListing[] @relation("ListingApprover")
+  releasedEscrows  EscrowLedger[]   @relation("EscrowReleaser")
+  reviewedDocs     Document[]       @relation("DocumentReviewer")
+  notifications    Notification[]
+  auditLogs        AuditLog[]
+}
+
+// =============================================================================
+// MODEL 2 — Vendor
+// Service provider profile (SDD §3.2)
+// =============================================================================
+
+model Vendor {
+  id             String     @id @default(auto()) @map("_id") @db.ObjectId
+  businessName   String
+  /// URL-friendly unique identifier
+  slug           String     @unique
+  category       Category[]
+  kycStatus      KycStatus  @default(PENDING)
+  /// Array of S3 document references: [{ key, type, uploadedAt }]
+  kycDocuments   Json[]
+  contactEmail   String
+  contactPhone   String
+  /// Structured address: { street, city, country }
+  address        Json?
+  /// AES-encrypted bank account details for payouts
+  bankDetails    Json?
+  /// Activated only after KYC approval
+  isActive       Boolean    @default(false)
+  /// Computed average rating
+  rating         Float      @default(0)
+  slaBreachCount Int        @default(0)
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+
+  // ── Relations ──────────────────────────────────────────────────────────────
+  users         User[]           @relation("VendorUsers")
+  listings      ServiceListing[]
+  bookings      Booking[]
+  escrowLedgers EscrowLedger[]
+}
+
+// =============================================================================
+// MODEL 3 — Agency
+// Travel agency (tenant) profile (SDD §3.3)
+// =============================================================================
+
+model Agency {
+  id             String   @id @default(auto()) @map("_id") @db.ObjectId
+  businessName   String
+  slug           String   @unique
+  licenseNumber  String?  @unique
+  contactEmail   String
+  contactPhone   String
+  walletBalance  Float    @default(0)
+  /// Admin-set pre-approved credit limit
+  creditLimit    Float    @default(0)
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  // ── Relations ──────────────────────────────────────────────────────────────
+  users         User[]              @relation("AgencyUsers")
+  enquiries     Enquiry[]
+  draftPackages DraftPackage[]
+  bookings      Booking[]
+  customers     Customer[]
+  transactions  WalletTransaction[]
+  escrowLedgers EscrowLedger[]
+  documents     Document[]
+  invoices      Invoice[]
+}
+
+// =============================================================================
+// MODEL 4 — ServiceListing
+// A vendor's marketplace offering (SDD §3.4)
+// =============================================================================
+
+model ServiceListing {
+  id                 String        @id @default(auto()) @map("_id") @db.ObjectId
+  vendorId           String        @db.ObjectId
+  category           Category
+  title              String
+  description        String?
+  /// ISO-3166-1 alpha-2 country code
+  destinationCountry String
+  inclusions         String[]
+  /// Required docs: [{ name, mandatory, description }]
+  requiredDocuments  Json[]
+  basePrice          Float
+  /// ISO 4217 currency code
+  currency           String        @default("USD")
+  /// Standard processing time in business days
+  slaDays            Int
+  status             ServiceStatus @default(DRAFT)
+  approvedById       String?       @db.ObjectId
+  approvedAt         DateTime?
+  /// null = unlimited inventory
+  inventoryCount     Int?
+  tags               String[]
+  createdAt          DateTime      @default(now())
+  updatedAt          DateTime      @updatedAt
+
+  // ── Relations ──────────────────────────────────────────────────────────────
+  vendor     Vendor   @relation(fields: [vendorId],     references: [id], onDelete: Cascade)
+  approvedBy User?    @relation("ListingApprover", fields: [approvedById], references: [id], onDelete: SetNull)
+  bookings   Booking[]
+}
+
+// =============================================================================
+// MODEL 5 — Enquiry
+// Customer enquiry raised by an agency (SDD §3.5)
+// =============================================================================
+
+model Enquiry {
+  id          String        @id @default(auto()) @map("_id") @db.ObjectId
+  agencyId    String        @db.ObjectId
+  customerId  String?       @db.ObjectId
+  title       String
+  status      EnquiryStatus @default(OPEN)
+  notes       String?
+  createdById String        @db.ObjectId
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  // ── Relations ──────────────────────────────────────────────────────────────
+  agency     Agency         @relation(fields: [agencyId],    references: [id], onDelete: Cascade)
+  customer   Customer?      @relation(fields: [customerId],  references: [id], onDelete: SetNull)
+  createdBy  User           @relation("EnquiryCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  drafts     DraftPackage[]
+}
+
+// =============================================================================
+// MODEL 6 — DraftPackage
+// Versioned draft quotation built under an enquiry (SDD §3.6)
+// =============================================================================
+
+model DraftPackage {
+  id              String      @id @default(auto()) @map("_id") @db.ObjectId
+  enquiryId       String      @db.ObjectId
+  agencyId        String      @db.ObjectId
+  /// Draft version number (incremented on each update)
+  version         Int         @default(1)
+  title           String
+  /// Line items: [{ listingId, qty, vendorPrice, agencyMargin, totalPrice }]
+  items           Json[]
+  subtotal        Float
+  marginTotal     Float
+  grandTotal      Float
+  /// S3 key of the generated PDF quotation
+  quotationPdfKey String?
+  whatsappSent    Boolean     @default(false)
+  expiresAt       DateTime?
+  status          DraftStatus @default(DRAFT)
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+
+  // ── Relations ──────────────────────────────────────────────────────────────
+  enquiry  Enquiry   @relation(fields: [enquiryId], references: [id], onDelete: Cascade)
+  agency   Agency    @relation(fields: [agencyId],  references: [id], onDelete: Cascade)
+  bookings Booking[]
+}
+
+// =============================================================================
+// MODEL 7 — Booking
+// Confirmed order record (SDD §3.7)
+// =============================================================================
+
+model Booking {
+  id                 String               @id @default(auto()) @map("_id") @db.ObjectId
+  /// Human-readable reference e.g. BK-2024-00123
+  bookingRef         String               @unique
+  agencyId           String               @db.ObjectId
+  customerId         String               @db.ObjectId
+  draftPackageId     String?              @db.ObjectId
+  listingId          String               @db.ObjectId
+  vendorId           String               @db.ObjectId
+  /// Number of units / pax
+  quantity           Int
+  /// Revalidated vendor price at booking time
+  vendorPrice        Float
+  agencyMargin       Float
+  platformCommission Float
+  totalAmount        Float
+  escrowAmount       Float
+  status             BookingStatus        @default(PENDING)
+  pipelineStage      BookingPipelineStage @default(BOOKING_CREATED)
+  notes              String?
+  createdAt          DateTime             @default(now())
+  updatedAt          DateTime             @updatedAt
+
+  // ── Relations ──────────────────────────────────────────────────────────────
+  agency        Agency          @relation(fields: [agencyId],       references: [id], onDelete: Restrict)
+  customer      Customer        @relation(fields: [customerId],     references: [id], onDelete: Restrict)
+  draftPackage  DraftPackage?   @relation(fields: [draftPackageId], references: [id], onDelete: SetNull)
+  listing       ServiceListing  @relation(fields: [listingId],      references: [id], onDelete: Restrict)
+  vendor        Vendor          @relation(fields: [vendorId],       references: [id], onDelete: Restrict)
+  escrowLedger  EscrowLedger?
+  documents     Document[]
+  invoices      Invoice[]
+}
+
+// =============================================================================
+// MODEL 8 — Customer (CRM)
+// End-customer record owned by an agency (SDD §3.8)
+// =============================================================================
+
+model Customer {
+  id             String                 @id @default(auto()) @map("_id") @db.ObjectId
+  /// Tenant isolation — all customer records are agency-scoped
+  agencyId       String                 @db.ObjectId
+  firstName      String
+  lastName       String
+  email          String?
+  /// WhatsApp-enabled phone
+  phone          String
+  /// ISO-3166-1 alpha-2
+  nationality    String?
+  /// AES-encrypted at rest
+  passportNumber String?
+  passportExpiry DateTime?
+  dateOfBirth    DateTime?
+  tags           String[]
+  pipelineStage  CustomerPipelineStage  @default(LEAD)
+  createdAt      DateTime               @default(now())
+  updatedAt      DateTime               @updatedAt
+
+  // ── Relations ──────────────────────────────────────────────────────────────
+  agency    Agency     @relation(fields: [agencyId], references: [id], onDelete: Cascade)
+  enquiries Enquiry[]
+  bookings  Booking[]
+  documents Document[]
+}
+
+// =============================================================================
+// MODEL 9 — WalletTransaction
+// Immutable ledger entry for agency wallet movements (SDD §3.9)
+// =============================================================================
+
+model WalletTransaction {
+  id            String                @id @default(auto()) @map("_id") @db.ObjectId
+  agencyId      String                @db.ObjectId
+  type          WalletTransactionType
+  /// Always stored as a positive number
+  amount        Float
+  balanceBefore Float
+  balanceAfter  Float
+  /// Polymorphic reference type: "Booking" | "Recharge" | "Refund"
+  referenceType String?
+  referenceId   String?               @db.ObjectId
+  description   String
+  status        TransactionStatus     @default(PENDING)
+  createdAt     DateTime              @default(now())
+
+  // ── Relations ──────────────────────────────────────────────────────────────
+  agency Agency @relation(fields: [agencyId], references: [id], onDelete: Cascade)
+}
+
+// =============================================================================
+// MODEL 10 — EscrowLedger
+// One escrow record per booking — holds funds until completion (SDD §3.10)
+// =============================================================================
+
+model EscrowLedger {
+  id           String       @id @default(auto()) @map("_id") @db.ObjectId
+  /// One-to-one with Booking
+  bookingId    String       @unique @db.ObjectId
+  agencyId     String       @db.ObjectId
+  vendorId     String       @db.ObjectId
+  amount       Float
+  /// Platform commission deducted on release
+  commission   Float
+  status       EscrowStatus @default(HELD)
+  heldAt       DateTime
+  releasedAt   DateTime?
+  releasedById String?      @db.ObjectId
+
+  // ── Relations ──────────────────────────────────────────────────────────────
+  booking     Booking  @relation(fields: [bookingId],    references: [id], onDelete: Cascade)
+  agency      Agency   @relation(fields: [agencyId],     references: [id], onDelete: Cascade)
+  vendor      Vendor   @relation(fields: [vendorId],     references: [id], onDelete: Cascade)
+  releasedBy  User?    @relation("EscrowReleaser", fields: [releasedById], references: [id], onDelete: SetNull)
+}
+
+// =============================================================================
+// MODEL 11 — Document
+// Customer or KYC document stored in S3 (SDD §3.11)
+// =============================================================================
+
+model Document {
+  id            String               @id @default(auto()) @map("_id") @db.ObjectId
+  bookingId     String               @db.ObjectId
+  customerId    String               @db.ObjectId
+  /// Tenant isolation
+  agencyId      String               @db.ObjectId
+  /// PASSPORT | VISA | NID | PHOTO | OTHER
+  type          String
+  name          String
+  /// S3 object key — globally unique
+  s3Key         String               @unique
+  s3Bucket      String
+  mimeType      String
+  fileSizeBytes Int
+  reviewStatus  DocumentReviewStatus @default(PENDING)
+  reviewedById  String?              @db.ObjectId
+  /// Rejection reason or review note
+  reviewNote    String?
+  uploadedAt    DateTime             @default(now())
+  updatedAt     DateTime             @updatedAt
+
+  // ── Relations ──────────────────────────────────────────────────────────────
+  booking    Booking   @relation(fields: [bookingId],   references: [id], onDelete: Cascade)
+  customer   Customer  @relation(fields: [customerId],  references: [id], onDelete: Cascade)
+  agency     Agency    @relation(fields: [agencyId],    references: [id], onDelete: Cascade)
+  reviewedBy User?     @relation("DocumentReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+}
+
+// =============================================================================
+// MODEL 12 — Invoice
+// Financial invoice for bookings, recharges, or commissions (SDD §3.12)
+// =============================================================================
+
+model Invoice {
+  id            String        @id @default(auto()) @map("_id") @db.ObjectId
+  /// Sequential invoice number e.g. INV-2024-00456
+  invoiceNumber String        @unique
+  agencyId      String        @db.ObjectId
+  bookingId     String?       @db.ObjectId
+  type          InvoiceType
+  /// Line items: [{ description, qty, unitPrice, total }]
+  lineItems     Json[]
+  subtotal      Float
+  taxAmount     Float         @default(0)
+  totalAmount   Float
+  status        InvoiceStatus @default(DRAFT)
+  /// S3 key for generated PDF
+  s3Key         String?
+  issuedAt      DateTime?
+  dueAt         DateTime?
+  createdAt     DateTime      @default(now())
+
+  // ── Relations ──────────────────────────────────────────────────────────────
+  agency  Agency   @relation(fields: [agencyId],  references: [id], onDelete: Cascade)
+  booking Booking? @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+}
+
+// =============================================================================
+// MODEL 13 — Notification
+// In-app, WhatsApp, and email notification records (SDD §3.13)
+// =============================================================================
+
+model Notification {
+  id             String              @id @default(auto()) @map("_id") @db.ObjectId
+  userId         String              @db.ObjectId
+  type           NotificationType
+  channel        NotificationChannel
+  title          String
+  message        String
+  /// ID of the linked entity (bookingId, documentId, etc.)
+  referenceId    String?             @db.ObjectId
+  /// For IN_APP channel only
+  isRead         Boolean             @default(false)
+  deliveryStatus DeliveryStatus      @default(PENDING)
+  createdAt      DateTime            @default(now())
+
+  // ── Relations ──────────────────────────────────────────────────────────────
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// =============================================================================
+// MODEL 14 — AuditLog
+// Immutable mutation log for all sensitive operations (SDD §3.14)
+// =============================================================================
+
+model AuditLog {
+  id         String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId     String   @db.ObjectId
+  /// e.g. BOOKING_CREATED, STATUS_UPDATED
+  action     String
+  /// Affected model name e.g. "Booking", "Document"
+  entityType String
+  entityId   String   @db.ObjectId
+  /// Previous state snapshot
+  oldValue   Json?
+  /// New state snapshot
+  newValue   Json?
+  ipAddress  String?
+  userAgent  String?
+  createdAt  DateTime @default(now())
+
+  // ── Relations ──────────────────────────────────────────────────────────────
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+}
